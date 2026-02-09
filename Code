@@ -1,0 +1,744 @@
+# Clean the environment pane
+rm(list=ls())
+
+### LIBRARIES IMPORT #######################
+
+# Load libraries
+library(tseries)
+library(readxl)
+library(dplyr)
+library(tidyverse)
+library(tidyr)
+library(forecast)
+library(ggplot2)
+library(tsibble)
+library(strucchange)
+library(entropy)
+library(seewave)
+library(zoo)
+library(forecast)
+library(tsibble)
+library(fabletools)
+library(zoo)
+library(dplyr)
+library(urca)
+library(forecast)
+
+### DATA PREPARATION #######################
+
+# Load Data
+data_raw <- read_excel(
+  "C:/Users/sven-/Documents/Copenhagen Business School/Courses/Predictive Analytics/NorskPetroleum.xlsx",
+  skip = 2
+)
+
+# Count number of observations
+nrow(data_raw)
+
+# Translate Norwegian column names to English
+data_adjusted <- data_raw
+colnames(data_adjusted) <- c("Month", "Oil", "Condensate", "NGL", "Gas", "Total_oil_equivalents")
+
+# Ensure data is numeric
+sapply(data_adjusted, is.numeric)
+
+# Obtain standardized date column
+data_adjusted <- data_adjusted %>%
+  mutate(
+    Month = as.character(Month),
+    Month = if_else(
+      nchar(Month) == 6,
+      sub("\\.1$", ".10", Month),
+      Month
+    )
+  ) %>%
+  # Separate into year and month
+  separate(
+    col = Month,
+    into = c("Year", "Month_num"),
+    sep = "\\.",
+    convert = TRUE
+  ) %>%
+  # Zero-pad month and create Date column
+  mutate(
+    Month_str = sprintf("%02d", Month_num),
+    # Create first day of month date (e.g., "201010" -> "2010-10-01")
+    Date = as.Date(paste0(Year, "-", Month_str, "-01"))
+  )
+
+# Retain relevant columns and observations
+data_gas <- data_adjusted %>%
+  select(Date, Gas) %>%
+  slice(76:n())
+
+# Count number of observations
+nrow(data_gas)
+
+# Create ts object of the original gas production series
+gas_ts <- ts(
+  data_gas$Gas,
+  start = c(1977, 9),
+  frequency = 12
+)
+
+### INITIAL DIAGNOSTICS #######################
+
+# Plot original time series
+ggplot(data_gas, aes(x = Date, y = Gas)) +
+  geom_line() +
+  labs(
+    title = "Monthly Norwegian Gas Production (Sep 1977 - Apr 2025)",
+    x = "Date",
+    y = "Gas (Million Sm³ oil equivalents)"
+  ) +
+  theme_minimal()
+
+# Calculate and plot 12-months standard deviation
+gas_zoo <- zoo(data_gas$Gas, order.by = as.Date(data_gas$Date))
+
+rolling_sd_12m <- rollapply(
+  gas_zoo,
+  width = 12,
+  FUN = sd,
+  align = "right",
+  fill = NA
+)
+
+data_gas$Rolling_SD_12m <- as.numeric(rolling_sd_12m)
+
+ggplot(data_gas, aes(x = as.Date(Date))) +
+  geom_line(aes(y = Rolling_SD_12m),  size = 1) +
+  labs(
+    title = "Rolling 12-Month Standard Deviation of Norwegian Gas Production (Sep 1977 - Apr 2025)",
+    x = "Date",
+    y = "Standard Deviation"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(hjust = 0.5)
+  )
+
+# Create new column with log-transformed data
+data_gas <- data_gas %>%
+  mutate(Gas_Log = log(Gas))
+
+# Plot log-transformed time series
+ggplot(data_gas, aes(x = Date, y = Gas_Log)) +
+  geom_line() +
+  labs(
+    title = "Log-Transformed Norwegian Monthly Gas Production (Sep 1977 - Apr 2025)",
+    x = "Date",
+    y = "Gas (Million Sm³ oil equivalents, log-transformed)"
+  ) +
+  theme_minimal()
+
+# Estimate lambda using Guerrero method
+lambda_gas <- BoxCox.lambda(data_gas$Gas, method = "guerrero")
+lambda_gas
+
+# Create new column with transformed data using box-cox
+data_gas$Gas_BoxCox <- BoxCox(data_gas$Gas, lambda = lambda_gas)
+
+# Plot transformed time series using box cox
+ggplot(data_gas, aes(x = Date, y = Gas_BoxCox)) +
+  geom_line() +
+  labs(
+    title = "Box-Cox-Transformed Monthly Norwegian Gas Production (Sep 1977 - Apr 2025)",
+    x = "Date",
+    y = "Gas (Million Sm³ oil equivalents, transformed)"
+  ) +
+  theme_minimal()
+
+# Create ts object with Box-Cox transformed gas production instead
+gas_ts_boxcox <- ts(
+  data_gas$Gas_BoxCox,
+  start = c(1977, 9),  # Year, Month
+  frequency = 12       # Monthly data
+)
+
+# Perform STL decomposition using Loss
+gas_stl <- stl(
+  gas_ts,
+  s.window = "periodic"
+)
+plot(gas_stl, main = "STL Decomposition of the Norwegian Gas Production (Original)")
+
+gas_stl_boxcox <- stl(
+  gas_ts_boxcox,
+  s.window = "periodic"
+)
+plot(gas_stl_boxcox, main = "STL Decomposition of the Norwegian Gas Production (Box-Cox transformed)")
+
+# Create seasonal plot
+ggseasonplot(
+  gas_ts_boxcox,
+  year.labels = TRUE,
+  year.labels.left = TRUE,
+  continuous = TRUE,
+  col = rainbow(length(unique(cycle(gas_ts)))),
+  main = "Seasonal Plot of Norwegian Gas Production (Box-Cox transformed)",
+  ylab = "Gas Production (transformed)"
+)
+
+# ACF plot
+Acf(
+  gas_ts_boxcox,
+  main = "ACF of Box-Cox Transformed Norwegian Gas Production",
+  lag.max = 36
+)
+
+# PACF plot
+Pacf(
+  gas_ts_boxcox,
+  main = "PACF of Box-Cox Transformed Norwegian Gas Production",
+  lag.max = 36
+)
+
+
+### STATIONARITY ############################
+
+# Conduct ADF test with constant (drift)
+adf_level_drift <- ur.df(gas_ts_boxcox, type = "drift", lags = 7)
+summary(adf_level_drift)
+
+# Conduct ADF test with constant and trend
+adf_level_trend <- ur.df(gas_ts_boxcox, type = "trend", lags = 7)
+summary(adf_level_trend)
+
+# Conduct KPSS test for level stationarity (around a mean)
+kpss_level <- ur.kpss(gas_ts_boxcox, type = "mu")
+summary(kpss_level)
+
+# Conduct KPSS test for trend stationarity (around a deterministic trend)
+kpss_trend <- ur.kpss(gas_ts_boxcox, type = "tau")
+summary(kpss_trend)
+
+# Apply seasonal differencing (lag = 12)
+gas_diff_seasonal12 <- diff(gas_ts_boxcox, lag = 12)
+
+# Conduct ADF test with constant (drift) on seasonally differenced series
+adf_diff_drift <- ur.df(gas_diff_seasonal12, type = "drift", lags = 7)
+summary(adf_diff_drift)
+
+# Conduct KPSS test for level stationarity on seasonally differenced series
+kpss_diff_level <- ur.kpss(gas_diff_seasonal12, type = "mu")
+summary(kpss_diff_level)
+
+# ACF plot
+Acf(
+  gas_diff_seasonal12,
+  main = "ACF of Seasonal Differenced Box-Cox Transformed Gas Production",
+  lag.max = 60
+)
+
+# PACF plot
+Pacf(
+  gas_diff_seasonal12,
+  main = "PACF of Seasonal Differenced Box-Cox Transformed Gas Production",
+  lag.max = 60
+)
+
+plot(
+  gas_diff_seasonal12,
+  type = "l",
+  main = "12-Month Seasonal Differenced Norwegian Gas Production",
+  xlab = "Time",
+  ylab = "Differenced Gas Production"
+)
+
+# Add horizontal mean line
+abline(h = mean(gas_diff_seasonal12, na.rm = TRUE), col = "red", lwd = 2, lty = 2)
+
+### STRUCTURAL BREAKS #######################
+
+# Generate time index
+time_index <- time(gas_diff_seasonal12)
+
+# Build data frame
+gas_diff_ts_df <- data.frame(
+  gas = as.numeric(gas_diff_seasonal12),
+  time = as.numeric(time_index)
+)
+
+# Compute F statistics across all possible breakpoints
+fs <- Fstats(
+  formula = gas ~ time,
+  data = gas_diff_ts_df
+)
+
+# Perform supF test with trim = 0.15
+supf <- sctest(fs, type = "supF", trim = 0.15)
+print(supf)
+
+# Visualize the F-statistics over time
+plot(fs, main = "F-statistics for Time Series from Sep 1977 to Apr 2025", ylab = "F-statistic", xlab = "Time")
+
+# Fit breakpoints model
+bp_model <- breakpoints(gas ~ time, data = gas_diff_ts_df)
+
+# Summary of breakpoints
+summary(bp_model)
+
+# Extract best 2 breakpoints
+opt_breaks <- breakpoints(bp_model, breaks = 2)
+break_indices <- opt_breaks$breakpoints
+break_times <- time_index[break_indices]
+
+# Plot with break lines
+plot(gas ~ time, data = gas_diff_ts_df, type = "l",
+     main = "SeasGas Series with Bai–Perron Breakpoints (m = 2)",
+     xlab = "Time", ylab = "Differenced Gas Production")
+abline(v = break_times, col = "red", lty = 2)
+
+# Get the index of the last breakpoint
+last_break_index <- max(bp_model$breakpoints, na.rm = TRUE)
+
+# Subset the original time series after the last breakpoint
+gas_diff_seasonal12_after_break <- window(gas_diff_seasonal12, 
+                               start = time(gas_diff_seasonal12)[last_break_index + 1])
+
+# Assuming your model is stored in 'bp_model' and your time series is 'gas_diff_seasonal12'
+
+# Get the breakpoints' indices
+break_indices <- bp_model$breakpoints
+
+# Get the corresponding time values (as fractional years)
+break_times_exact <- time(gas_diff_seasonal12)[break_indices]
+
+# Convert to Year and Month format
+break_years <- floor(break_times_exact)
+break_months <- round((break_times_exact - break_years) * 12 + 1)
+
+# Print all breakpoints in Year-Month format
+for (i in seq_along(break_years)) {
+  cat("Breakpoint", i, "occurs at:", break_years[i], "-", break_months[i], "\n")
+}
+
+# Subset the original time series after the last breakpoint
+gas_ts_after_break <- window(gas_ts_boxcox, 
+                                          start = time(gas_diff_seasonal12)[last_break_index + 1])
+
+# Create a time index for the subset
+time_index_after <- time(gas_diff_seasonal12_after_break)
+
+# Build data frame for the subset
+gas_diff_ts_df_after <- data.frame(
+  gas = as.numeric(gas_diff_seasonal12_after_break),
+  time = as.numeric(time_index_after)
+)
+
+n_obs_after_break <- nrow(gas_diff_ts_df_after)
+print(n_obs_after_break)
+
+# Compute F-statistics across possible breakpoints for subset
+fs_after <- Fstats(gas ~ time, data = gas_diff_ts_df_after)
+
+# Perform supF test
+supf_after <- sctest(fs_after, type = "supF", , trim = 0.15)
+
+# Print the result
+print(supf_after)
+
+# Visualize the F-statistics over time
+plot(fs_after, main = "F-statistics for Time Series from Sep 1993 to Apr 2025", ylab = "F-statistic", xlab = "Time")
+abline(h = supf_after$statistic, col = "red", lty = 2)  # Add SupF critical value for reference
+
+# Conduct ADF test with constant (drift)
+adf_seasonal <- ur.df(gas_diff_seasonal12_after_break, type = "drift", lags = 7)
+summary(adf_seasonal)
+
+# Conduct KPSS test for level stationarity (around a mean)
+kpss_seasonal <- ur.kpss(gas_diff_seasonal12_after_break, type = "mu")
+summary(kpss_seasonal)
+
+# Apply first differencing to seasonally differenced series (post-break) ---
+gas_diff_seasonal12_first_after_break <- diff(gas_diff_seasonal12_after_break, differences = 1)
+
+# Conduct ADF test with constant (drift)
+adf_seasonal_first <- ur.df(gas_diff_seasonal12_first_after_break, type = "drift", lags = 7)
+summary(adf_seasonal_first)
+
+# Conduct KPSS test for level stationarity (around a mean)
+kpss_seasonal_first <- ur.kpss(gas_diff_seasonal12_first_after_break, type = "mu")
+summary(kpss_seasonal_first)
+
+### CREATE TRAINING AND TEST SETS #######################
+
+# Create a tibble with Date index and gas values
+gas_tbl <- tibble::tibble(
+  index = as.Date(as.yearmon(time(gas_ts_after_break))),
+  value = as.numeric(gas_ts_after_break)
+)
+
+n_obs <- nrow(gas_tbl)
+n_obs
+
+
+# Create tsibble
+gas_tsibble <- gas_tbl %>% 
+  as_tsibble(index = index)
+
+# Compute 80/20 split
+n_total <- nrow(gas_tsibble)
+n_train <- floor(0.8 * n_total)
+n_test <- n_total - n_train
+
+# Create training and test sets
+train_tsibble <- gas_tsibble %>%
+  slice_head(n = n_train)
+
+test_tsibble <- gas_tsibble%>%
+  slice_tail(n = n_test)
+
+n_train_obs <- nrow(train_tsibble)
+n_test_obs <- nrow(test_tsibble)
+
+n_train_obs
+n_test_obs
+
+# Convert training data to time series object
+train_ts <- ts(
+  train_tsibble$value,
+  start = c(as.integer(format(min(train_tsibble$index), "%Y")),
+            as.integer(format(min(train_tsibble$index), "%m"))),
+  frequency = 12
+)
+
+# Difference explicitly for training set
+gas_diff_seasonal12_first <- diff(
+  diff(train_ts, lag = 12),
+  differences = 1
+)
+
+### SARIMA #######################
+
+# Apply Auto ARIMA
+auto_arima <- auto.arima(
+  train_ts,
+  max.Q = 3,
+  stepwise = FALSE,       # Disable stepwise to search the whole space
+  approximation = FALSE   # Use exact maximum likelihood (slower, more accurate)
+)
+checkresiduals(auto_arima)
+summary(auto_arima)
+
+# --> SARIMA(1,1,2)(0,1,1)[12] 
+# AIC=-265.42   AICc=-265.21   BIC=-247.07
+
+# Manual ARIMA
+
+# Plot ACF and PACF for ARIMA model specification
+Acf(
+  gas_diff_seasonal12_first,
+  lag.max = 48,
+  main = "ACF Plot of Training Data (Seasonally and First Differenced)"
+)
+
+# PACF
+Pacf(
+  gas_diff_seasonal12_first,
+  lag.max = 48,
+  main = "PACF Plot of Training Data (Seasonally and First Differenced)"
+)
+
+# Trial Error for p (1-3)
+
+# SARIMA(0,1,1)(3,1,1)
+# SARIMA(1,1,1)(3,1,1)
+# SARIMA(2,1,1)(3,1,1)
+# SARIMA(3,1,1)(3,1,1)
+# SARIMA(4,1,1)(3,1,1)
+
+# Trial Error for q (1-4)
+# SARIMA(X,1,1)(3,1,1)
+# SARIMA(X,1,2)(3,1,1)
+# SARIMA(X,1,3)(3,1,1)
+
+# Manual ARIMAs
+
+# Trial and Error for p
+
+# Manual ARIMAs with q = 2 (Non-seasonal MA order)
+
+# SARIMA(0,1,2)(3,1,1)
+arima_012_311 <- Arima(
+  train_ts,
+  order = c(0,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+summary(arima_012_311)
+checkresiduals(arima_012_311)
+# AIC=-267.4   AICc=-267.01   BIC=-241.71
+
+# SARIMA(0,1,2)(2,1,1)
+arima_012_211 <- Arima(
+  train_ts,
+  order = c(0,1,2),
+  seasonal = list(order = c(2,1,1), period=12)
+)
+summary(arima_012_211)
+# AIC=-262.78   AICc=-262.48   BIC=-240.76
+
+# SARIMA(0,1,2)(1,1,1)
+arima_012_111 <- Arima(
+  train_ts,
+  order = c(0,1,2),
+  seasonal = list(order = c(1,1,1), period=12)
+)
+checkresiduals(arima_012_311)
+summary(arima_012_111)
+# AIC=-264.58   AICc=-264.37   BIC=-246.23
+
+# SARIMA(1,1,2)(3,1,1)
+arima_112_311 <- Arima(
+  train_ts,
+  order = c(1,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+summary(arima_112_311)
+checkresiduals(arima_112_311)
+# AIC=-268.89   AICc=-268.38   BIC=-239.53
+
+# SARIMA(2,1,2)(3,1,1)
+arima_212_311 <- Arima(
+  train_ts,
+  order = c(2,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+summary(arima_212_311)
+checkresiduals(arima_212_311)
+# AIC=-262.31   AICc=-261.8   BIC=-232.95
+
+# SARIMA(3,1,2)(3,1,1)
+arima_312_311 <- Arima(
+  train_ts,
+  order = c(3,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+checkresiduals(arima_312_311)
+summary(arima_312_311)
+# AIC=-266.03   AICc=-265.24   BIC=-229.33
+
+# SARIMA(4,1,2)(3,1,1)
+arima_412_311 <- Arima(
+  train_ts,
+  order = c(4,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+checkresiduals(arima_412_311)
+summary(arima_412_311)
+# AIC=-263.99   AICc=-263.04   BIC=-223.62
+
+# SARIMA(1,1,2)(3,1,1)[12]
+# AIC=-268.89   AICc=-268.38   BIC=-239.53
+
+# SARIMA(1,1,0)(3,1,1)[12]
+arima_110_311 <- Arima(
+  train_ts,
+  order = c(1,1,0),
+  seasonal = list(order = c(3,1,1), period=12),
+)
+checkresiduals(arima_110_311)
+summary(arima_110_311)
+# AIC=-219.36   AICc=-219.07   BIC=-197.34
+
+# SARIMA(1,1,1)(3,1,1)[12]
+arima_111_311 <- Arima(
+  train_ts,
+  order = c(1,1,1),
+  seasonal = list(order = c(3,1,1), period=12),
+)
+checkresiduals(arima_111_311)
+summary(arima_111_311)
+# AIC=-265.8   AICc=-265.4   BIC=-240.11
+
+# SARIMA(1,1,2)(3,1,1)[12]
+arima_112_311 <- Arima(
+  train_ts,
+  order = c(1,1,2),
+  seasonal = list(order = c(3,1,1), period=12)
+)
+summary(arima_112_311)
+checkresiduals(arima_112_311)
+# AIC=-268.89   AICc=-268.38   BIC=-239.53
+
+arima_113_311 <- Arima(
+  train_ts,
+  order = c(1,1,3),
+  seasonal = list(order = c(3,1,1), period=12),
+)
+summary(arima_113_211)
+# AIC=-261.53   AICc=-261.02   BIC=-232.17
+
+# SARIMA(1,1,2)(1,1,1)[12]
+arima_112_111 <- Arima(
+  train_ts,
+  order = c(1,1,2),
+  seasonal = list(order = c(1,1,1), period=12)
+)
+summary(arima_112_111)
+checkresiduals(arima_112_111)
+# AIC=-265.01   AICc=-264.71   BIC=-242.99
+
+# SARIMA(1,1,2)(2,1,1)[12]
+arima_112_211 <- Arima(
+  train_ts,
+  order = c(1,1,2),
+  seasonal = list(order = c(2,1,1), period=12)
+)
+summary(arima_112_211)
+checkresiduals(arima_112_211)
+# AIC=-263.4   AICc=-263   BIC=-237.71
+
+
+# Best "Manual" ARIMA: SARIMA(1,1,2)(3,1,1)[12]
+# AIC=-268.6   AICc=-268.09   BIC=-239.24
+
+# Best Auto ARIMA: SARIMA(1,1,2)(0,1,1)[12] 
+# AIC=-265.42   AICc=-265.21   BIC=-247.07
+
+### ETS #######################
+
+ets_auto <- ets(train_ts)
+checkresiduals(ets_auto)
+summary(ets_auto)
+
+# ETS(A,N,A) 
+
+# AIC     AICc      BIC 
+# 620.3837 622.0562 676.0897 
+
+#
+plot(gas_ts_after_break,
+     main = "Training Time Series",
+     ylab = "Value",
+     xlab = "Time",
+     col = "blue")
+
+ets_AAA <- ets(
+  train_ts,
+  model = "AAA",
+  damped = FALSE
+)
+checkresiduals(ets_AAA)
+summary(ets_AAA)
+
+# ETS(A,A,A) 
+# AIC     AICc      BIC
+# 629.7668 631.9142 692.9003
+
+ets_aada <- ets(
+  train_ts,
+  model = "AAA",
+  damped = TRUE
+)
+checkresiduals(ets_aada)
+summary(ets_aada)
+
+# ETS(A,Ad,A)
+# AIC     AICc      BIC
+# 625.3505 627.7590 692.1977
+
+### FORECASTING ON TEST SET #######################
+
+# Number of periods in test set
+h <- nrow(test_tsibble)
+
+# Forecast h steps ahead
+fcast_manual_arima <- forecast(arima_112_311, h = h)
+
+# Convert test_tsibble to ts for plotting
+test_ts <- ts(
+  test_tsibble$value,
+  start = c(as.integer(format(min(test_tsibble$index), "%Y")),
+            as.integer(format(min(test_tsibble$index), "%m"))),
+  frequency = 12
+)
+
+autoplot(fcast_manual_arima) +
+  autolayer(test_ts, series = "Actual", color = "red") +
+  labs(
+    title = "Forecast Performance of SARIMA(1,1,2)(3,1,1)[12] Compared to Actual Values",
+    y = "Gas Production (Box-cox transformed)",
+    x = "Time"
+  ) +
+  guides(colour = guide_legend(title = "Series")) +
+  theme_minimal()
+
+acc_112_311 <- accuracy(fcast_manual_arima, test_ts)
+
+fcast_auto_arima <- forecast(auto_arima, h = h)
+
+autoplot(fcast_auto_arima) +
+  autolayer(test_ts, series = "Actual", color = "red") +
+  labs(
+    title = "Forecast Performance of SARIMA(1,1,2)(0,1,1)[12] Compared to Actual Values",
+    y = "Gas Production (Box-cox transformed)",
+    x = "Time"
+  ) +
+  guides(colour = guide_legend(title = "Series")) +
+  theme_minimal()
+
+acc_auto <- accuracy(fcast_auto_arima, test_ts)
+
+acc_112_311
+acc_auto
+
+h <- length(test_ts)  # or nrow(test_tsibble) if using tsibble
+fcast_ets <- forecast(ets_aada, h = h)
+
+# 3. Plot forecast vs actual
+autoplot(fcast_ets) +
+  autolayer(test_ts, series = "Actual", color = "red") +
+  labs(
+    title = "Forecast Performance of ETS(A,Ad,A) Compared to Actual Values",
+    x = "Time",
+    y = "Gas Production (Box-cox transformed)"
+  ) +
+  guides(colour = guide_legend(title = "Series")) +
+  theme_minimal()
+
+# 4. Calculate forecast accuracy on the test set
+acc_ets <- accuracy(fcast_ets, test_ts)
+acc_ets
+
+# 4. Calculate forecast accuracy on the test set
+acc_ets <- accuracy(fcast_ets, test_ts)
+acc_ets
+
+h <- length(test_ts)  # or nrow(test_tsibble) if using tsibble
+fcast_ets_auto <- forecast(ets_auto, h = h)
+
+# 3. Plot forecast vs actual
+autoplot(fcast_ets_auto) +
+  autolayer(test_ts, series = "Actual", color = "red") +
+  labs(
+    title = "Forecast Performance of ETS(A,N,A) Compared to Actual Values",
+    x = "Time",
+    y = "Gas Production (Box-cox transformed)"
+  ) +
+  guides(colour = guide_legend(title = "Series")) +
+  theme_minimal()
+
+# 4. Calculate forecast accuracy on the test set
+acc_ets_auto <- accuracy(fcast_ets_auto, test_ts)
+acc_ets_auto
+
+# Fit the ETS(A,Ad,A) model on the full historical data
+ets_aada_full <- ets(
+  gas_ts_after_break,        # your full available data
+  model = "AAA",
+  damped = TRUE
+)
+
+# Forecast 24 months ahead
+h <- 24
+fcast_aada_ets <- forecast(ets_aada_full, h = h)
+
+# Plot the forecast
+autoplot(fcast_aada_ets) +
+  ggtitle("Forecast of Norwegian Gas Production using ETS(A,Ad,A) from May 2025 to May 2027") +
+  xlab("Time") +
+  ylab("Gas Production (Box-cox transformed)") +
+  theme_minimal()
+
